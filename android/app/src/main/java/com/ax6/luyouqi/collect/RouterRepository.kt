@@ -1,6 +1,7 @@
 package com.ax6.luyouqi.collect
 
 import kotlinx.coroutines.Dispatchers
+import com.ax6.luyouqi.domain.ConnEntry
 import com.ax6.luyouqi.domain.DeviceKind
 import com.ax6.luyouqi.domain.DeviceSnapshot
 import com.ax6.luyouqi.domain.HostHint
@@ -432,6 +433,24 @@ class RouterRepository(private val session: RouterSession) {
         remarksAt = now
         return map
     }
+
+    /**
+     * 实时连接页：拉一次 conntrack 明细。
+     * 路由器侧已经剔除 TIME_WAIT，回环在这里补滤；拿不到就当空表。
+     */
+    suspend fun conntrack(): List<ConnEntry> =
+        Conntrack.parse(session.call("luci", "getConntrackList", buildJsonObject { }))
+
+    /** LAN 的 v4/v6 前缀（带掩码），用于把连接归到内网主机；未采样时为空，调用方用私网兜底。 */
+    fun lanPrefixes(): List<String> =
+        lastIfaces.firstOrNull { it.id == "lan" }?.let { it.ipv4 + it.ipv6 }.orEmpty()
+            .filter { it.contains('/') }
+
+    /** 路由器自身在 LAN 上的地址（去掩码），连接页据此把它标成「路由器」而不是一串 IP。 */
+    fun lanSelfIps(): List<String> =
+        lastIfaces.firstOrNull { it.id == "lan" }?.let { it.ipv4 + it.ipv6 }.orEmpty()
+            .map { it.substringBefore('/') }
+            .filter { it.isNotBlank() }
 
     /** 重启路由器：网页版 /api/system/reboot 同样走 system.reboot。 */
     suspend fun reboot() {

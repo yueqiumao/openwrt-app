@@ -8,6 +8,7 @@ import com.ax6.luyouqi.collect.RouterRepository
 import com.ax6.luyouqi.data.Ax6Db
 import com.ax6.luyouqi.data.CredentialStore
 import com.ax6.luyouqi.data.HistoryStore
+import com.ax6.luyouqi.domain.ConnEntry
 import com.ax6.luyouqi.domain.DeviceSnapshot
 import com.ax6.luyouqi.domain.HistoryPoint
 import com.ax6.luyouqi.domain.HomeData
@@ -81,6 +82,22 @@ data class VantageProbe(
     val message: String = "",
 )
 
+/**
+ * 「实时连接」页的状态。只在页面可见时刷新：条目越少刷得越快，
+ * 越界就自动降频，避免和首页 3 秒采样抢同一个 ubus 会话。
+ */
+data class ConnectionUi(
+    val entries: List<ConnEntry> = emptyList(),
+    val loading: Boolean = false,
+    val error: String? = null,
+    val intervalMs: Long = 3_000L,
+    val updatedAt: Long = 0L,
+    /** 手动暂停：协程已停，数据保留在界面上，恢复后重新开跑。 */
+    val paused: Boolean = false,
+    /** 五元组 → 最近一次观测到字节增长的时刻（毫秒）。只对仍在表里的连接有意义。 */
+    val activity: Map<String, Long> = emptyMap(),
+)
+
 data class Capabilities(
     val items: List<ProbeItem> = emptyList(),
     val vantage: VantageProbe = VantageProbe(),
@@ -109,6 +126,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _probe = MutableStateFlow<ProbeUi>(ProbeUi.Idle)
     val probe: StateFlow<ProbeUi> = _probe
     private var probeJob: Job? = null
+
+    /** 实时连接页：仅页面可见时运行。 */
+    private val _connections = MutableStateFlow(ConnectionUi())
+    val connections: StateFlow<ConnectionUi> = _connections
+    private var connJob: Job? = null
+
+    /** 上一拍的「五元组 → 累计字节」，只用来算最近增长；离开页面即清空。 */
+    private var connSeen: Map<String, Pair<Long, Long>> = emptyMap()
+
+    /** 恢复/首次进入后的第一拍只刷基线，不做增长判断（暂停期间累计的流量不算"刚刚增长"）。 */
+    private var connBaselineOnly = true
 
     /** 诊断日志（最近一次崩溃栈 + 最近事件），只用于排查「打开即消失」。 */
     private val _diag = MutableStateFlow("")
@@ -140,6 +168,104 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setManualExit(manual: Boolean) {
         _manualExit.value = manual
         prefs.edit().putBoolean("exit_manual", manual).apply()
+    }
+
+    /** LAN 前缀：连接归属用；采样还没跑过时返回空，由聚合侧兜底私网段。 */
+    fun lanPrefixes(): List<String> = repository?.lanPrefixes().orEmpty()
+
+    /** 路由器自身 LAN 地址：连接页把自家那几行标成「路由器」。 */
+    fun lanSelfIps(): List<String> = repository?.lanSelfIps().orEmpty()
+
+    /** 进入「实时连接」页：开始按自适应节奏拉 conntrack 明细。 */
+    fun openConnections() {
+        if (_connections.value.paused) _connections.value = _connections.value.copy(paused = false, loading = false)
+        startConnections()
+    }
+
+    /** 点「每 3 秒」：暂停就停协程并保留数据，再点一次恢复。 */
+    fun toggleConnectionsPause() {
+        val cur = _connections.value
+        if (cur.paused) {
+            _connections.value = cur.copy(paused = false, loading = false)
+            startConnections()
+        } else {
+            // 立即停，不再打路由器；数据留在界面上，文字提示「暂停中」
+            connJob?.cancel()
+            connJob = null
+            _connections.value = cur.copy(paused = true, loading = false)
+        }
+    }
+
+    private fun startConnections() {
+        if (connJob?.isActive == true) return
+        // 每次开跑的第一拍只记基线，避免把暂停期间的累计算成"刚刚增长"
+        connBaselineOnly = true
+        connJob = viewModelScope.launch {
+            while (isActive) {
+                if (_state.value !is AppUiState.Connected) break
+                val repo = repository ?: break
+                if (!_foreground.value) {
+                    // 退到后台就不再问路由器，回前台立刻补一拍
+                    delay(1_500L)
+                    continue
+                }
+                _connections.value = _connections.value.copy(loading = true)
+                val started = System.currentTimeMillis()
+                val result = runCatching { withContext(Dispatchers.IO) { repo.conntrack() } }
+                val now = System.currentTimeMillis()
+                result.onSuccess { list ->
+                    val activity = trackActivity(list, now)
+                    _connections.value = ConnectionUi(
+                        entries = list,
+                        loading = false,
+                        error = null,
+                        intervalMs = com.ax6.luyouqi.collect.Conntrack.refreshIntervalMs(list.size),
+                        updatedAt = now,
+                        activity = activity,
+                    )
+                }.onFailure { e ->
+                    _connections.value = _connections.value.copy(
+                        loading = false,
+                        error = if (e is RouterException) friendly(e) else e.message ?: "读取失败",
+                    )
+                }
+                val cost = System.currentTimeMillis() - started
+                delay((_connections.value.intervalMs - cost).coerceAtLeast(800L))
+            }
+        }
+    }
+
+    /** 离开页面：停轮询并清空，避免残留数据继续渲染。 */
+    fun closeConnections() {
+        connJob?.cancel()
+        connJob = null
+        connSeen = emptyMap()
+        connBaselineOnly = true
+        _connections.value = ConnectionUi()
+    }
+
+    /**
+     * 用相邻两拍做差分，算出每条连接"最近一次观测到字节增长"的时刻。
+     * 新连接按刚活跃算；字节变小视为五元组被复用，重置；本拍消失的直接丢弃。
+     */
+    private fun trackActivity(list: List<ConnEntry>, now: Long): Map<String, Long> {
+        val baseline = connBaselineOnly
+        connBaselineOnly = false
+        val next = HashMap<String, Pair<Long, Long>>(list.size)
+        val activity = HashMap<String, Long>(list.size)
+        list.forEach { entry ->
+            val key = com.ax6.luyouqi.collect.Conntrack.key(entry)
+            val prev = connSeen[key]
+            val growAt = when {
+                prev == null -> now
+                entry.bytes != prev.first -> if (baseline) prev.second else now
+                else -> prev.second
+            }
+            next[key] = entry.bytes to growAt
+            activity[key] = growAt
+        }
+        connSeen = next
+        return activity
     }
 
     /** 完全关闭前停掉轮询，避免退出瞬间再打一次路由器。 */

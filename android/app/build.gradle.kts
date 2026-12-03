@@ -15,8 +15,8 @@ android {
         applicationId = "com.ax6.luyouqi"
         minSdk = 26
         targetSdk = 35
-        versionCode = 37
-        versionName = "1.4.00"
+        versionCode = 43
+        versionName = "1.4.06"
     }
 
     signingConfigs {

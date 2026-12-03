@@ -24,6 +24,7 @@ class MainActivity : ComponentActivity() {
             val dark by viewModel.dark.collectAsStateWithLifecycle()
             val manualExit by viewModel.manualExit.collectAsStateWithLifecycle()
             val probe by viewModel.probe.collectAsStateWithLifecycle()
+            val connections by viewModel.connections.collectAsStateWithLifecycle()
             Ax6Theme(darkTheme = dark) {
                 val state by viewModel.state.collectAsStateWithLifecycle()
                 when (val current = state) {
@@ -61,6 +62,12 @@ class MainActivity : ComponentActivity() {
                         onProbe = viewModel::runProbe,
                         readLog = viewModel::logReport,
                         onRecheckVantage = viewModel::recheckVantage,
+                        connections = connections,
+                        lanPrefixes = viewModel.lanPrefixes(),
+                        routerIps = viewModel.lanSelfIps(),
+                        onOpenConnections = viewModel::openConnections,
+                        onCloseConnections = viewModel::closeConnections,
+                        onToggleConnectionsPause = viewModel::toggleConnectionsPause,
                     )
                 }
             }

@@ -29,11 +29,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -61,6 +64,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ax6.luyouqi.AppUiState
+import com.ax6.luyouqi.ConnectionUi
 import com.ax6.luyouqi.domain.Device
 import com.ax6.luyouqi.domain.HistoryPoint
 import com.ax6.luyouqi.domain.HomeData
@@ -93,10 +97,21 @@ fun HomeScreen(
     onProbe: () -> Unit = {},
     readLog: () -> String = { "" },
     onRecheckVantage: () -> Unit = {},
+    connections: ConnectionUi = ConnectionUi(),
+    lanPrefixes: List<String> = emptyList(),
+    routerIps: List<String> = emptyList(),
+    onOpenConnections: () -> Unit = {},
+    onCloseConnections: () -> Unit = {},
+    onToggleConnectionsPause: () -> Unit = {},
 ) {
     var selected by remember { mutableStateOf<Device?>(null) }
     var subPage by remember { mutableStateOf(0) }
     var confirmExit by remember { mutableStateOf(false) }
+
+    // 只有停在「实时连接」页时才拉 conntrack：进入即开、离开（含返回键）即停
+    LaunchedEffect(subPage) {
+        if (subPage == 5) onOpenConnections() else onCloseConnections()
+    }
 
     // 返回键：扫描子页 → 回设置页；手动退出 → 直接回桌面；非首页 tab → 回首页；首页 → 确认退出
     BackHandler(enabled = true) {
@@ -114,13 +129,17 @@ fun HomeScreen(
             .background(Ax6Tokens.Bg)
             .statusBarsPadding(),
     ) {
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = Ax6Dimens.PagePadding, vertical = 8.dp),
-        ) {
+        val scroll = rememberScrollState()
+        val scrollScope = rememberCoroutineScope()
+        // 只在跨过阈值时重组一次，不在滚动过程中每帧读 state
+        val showTop by remember { derivedStateOf { scroll.value > 800 } }
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(scroll)
+                    .padding(horizontal = Ax6Dimens.PagePadding, vertical = 8.dp),
+            ) {
             if (subPage == 1) {
                 ScanPage(state, onScan = onScan) { subPage = 0 }
             } else if (subPage == 2) {
@@ -129,6 +148,15 @@ fun HomeScreen(
                 LogPage(remember { readLog() }) { subPage = 0 }
             } else if (subPage == 4) {
                 MoreFeaturesPage(state.caps.vantage, onRecheck = onRecheckVantage) { subPage = 0 }
+            } else if (subPage == 5) {
+                ConnectionsPage(
+                    view = connections,
+                    devices = state.devices?.devices.orEmpty(),
+                    lanPrefixes = lanPrefixes,
+                    routerIps = routerIps,
+                    onTogglePause = onToggleConnectionsPause,
+                    onBack = { subPage = 0 },
+                )
             } else {
                 when (state.tab) {
                     0 -> OverviewTab(state, onRefresh, onRange)
@@ -147,9 +175,30 @@ fun HomeScreen(
                         onOpenProbe = { subPage = 2 },
                         onOpenLog = { subPage = 3 },
                         onOpenMore = { subPage = 4 },
+                        onOpenConnections = { subPage = 5 },
                     )
                     else -> Unit
                 }
+            }
+            }
+
+            // 明细列表可能很长，滚过一屏后给个返回顶部按钮（只在实时连接页）
+            if (subPage == 5 && showTop) {
+                Text(
+                    "↑",
+                    color = Ax6Tokens.Accent,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 14.dp, bottom = 22.dp)
+                        .background(Ax6Tokens.CardSolid, CircleShape)
+                        .border(1.dp, Ax6Tokens.Line, CircleShape)
+                        .clickable {
+                            scrollScope.launch { scroll.animateScrollTo(0) }
+                        }
+                        .padding(horizontal = 11.dp, vertical = 4.dp),
+                )
             }
         }
         if (subPage == 0) BottomNav(state.tab, onTab)
@@ -1119,6 +1168,7 @@ private fun SettingsTab(
     onOpenProbe: () -> Unit = {},
     onOpenLog: () -> Unit = {},
     onOpenMore: () -> Unit = {},
+    onOpenConnections: () -> Unit = {},
 ) {
     var confirmReboot by remember { mutableStateOf(false) }
     var pickExitMode by remember { mutableStateOf(false) }
@@ -1154,6 +1204,8 @@ private fun SettingsTab(
     CardBox {
         CardHead("工具")
         Spacer(Modifier.height(2.dp))
+        ActionRow("实时连接", "→", onClick = onOpenConnections)
+        ActionDivider()
         ActionRow("扫描WiFi", "→", onClick = onOpenScan)
         ActionDivider()
         ActionRow("公网检测", "→", onClick = onOpenProbe)
